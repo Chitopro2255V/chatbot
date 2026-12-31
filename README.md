@@ -20,6 +20,9 @@ Un chatbot en español con Gemini, listo para Vercel. Sin framework, sin build y
 | `GEMINI_API_KEY` | Sí | Tu key de Gemini |
 | `GEMINI_MODEL` | No | Cambia el modelo. Por defecto `gemini-helium` |
 
+Si el modelo principal está saturado, sin cuota o tarda más de 7 segundos en empezar, responde
+`gemini-3.5-flash-lite`, y durante un minuto los mensajes van directo a ese respaldo.
+
 Nunca escribas la key en el código: este repositorio es público.
 
 ## Usarlo en tu computadora

@@ -34,6 +34,7 @@ const run = async (request, upstream, overrides = {}) => {
     env,
     limiter: createLimiter(),
     log: () => {},
+    health: {},
     fetch: async (url, init) => {
       calls.push({ url: String(url), init });
       return typeof upstream === 'function' ? upstream(url, init) : upstream;
@@ -100,16 +101,18 @@ test('without a key it answers 503 and does not call Gemini', async () => {
 });
 
 test('maps Gemini errors without leaking their details', async () => {
+  // [status, body, code, models tried]
   const cases = [
-    [400, { error: { message: 'API key not valid. secret-detail', details: [{ reason: 'API_KEY_INVALID' }] } }, 'invalid_key'],
-    [403, { error: { message: 'Your API key was reported as leaked. secret-detail' } }, 'invalid_key'],
-    [404, { error: { message: 'model secret-detail' } }, 'bad_model'],
-    [429, { error: { message: 'quota secret-detail' } }, 'quota'],
-    [503, { error: { message: 'overloaded secret-detail' } }, 'busy'],
-    [400, { error: { message: 'something else secret-detail' } }, 'upstream'],
+    [400, { error: { message: 'API key not valid. secret-detail', details: [{ reason: 'API_KEY_INVALID' }] } }, 'invalid_key', 1],
+    [403, { error: { message: 'Your API key was reported as leaked. secret-detail' } }, 'invalid_key', 1],
+    [404, { error: { message: 'model secret-detail' } }, 'bad_model', 1],
+    [429, { error: { message: 'quota secret-detail' } }, 'quota', 2],
+    [503, { error: { message: 'overloaded secret-detail' } }, 'busy', 2],
+    [400, { error: { message: 'something else secret-detail' } }, 'upstream', 1],
   ];
-  for (const [status, body, code] of cases) {
-    const { response, lines } = await run(ask(hello), Response.json(body, { status }));
+  for (const [status, body, code, tried] of cases) {
+    const { response, lines, calls } = await run(ask(hello), () => Response.json(body, { status }));
+    assert.equal(calls.length, tried, code);
     assert.equal(lines[0].error.code, code);
     assert.ok(response.status >= 400);
     assert.ok(!JSON.stringify(lines).includes('secret-detail'));
@@ -208,6 +211,7 @@ test('cancelling the response aborts the call to Gemini', async () => {
     env,
     limiter: createLimiter(),
     log: () => {},
+    health: {},
     fetch: async (_url, init) => {
       signal = init.signal;
       return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(frame('a'))) }));
@@ -217,4 +221,97 @@ test('cancelling the response aborts the call to Gemini', async () => {
   await reader.read();
   await reader.cancel();
   assert.equal(signal.aborted, true);
+});
+
+const modelOf = (url) => /models\/([^:]+):/.exec(url)[1];
+const tried = (calls) => calls.map(({ url }) => modelOf(url));
+const good = () => sse(frame('Hola', { finishReason: 'STOP' }));
+const hang = (init) =>
+  new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError'))));
+const silent = (init) =>
+  new Response(
+    new ReadableStream({
+      start: (c) => init.signal.addEventListener('abort', () => c.error(new DOMException('x', 'AbortError'))),
+    }),
+  );
+
+test('uses the backup model when the main one is busy, out of quota, silent or down', async () => {
+  const failures = {
+    busy: () => Response.json({}, { status: 503 }),
+    quota: () => Response.json({}, { status: 429 }),
+    'no headers': hang,
+    'no text': silent,
+    network: () => { throw new TypeError('fetch failed'); },
+    'cut before any text': () => sse('data: {}\n\n'),
+  };
+  for (const [name, failure] of Object.entries(failures)) {
+    const upstream = (url, init) => (modelOf(url) === 'gemini-helium' ? failure(init) : good());
+    const { lines, calls } = await run(ask(hello), upstream, { patience: 30 });
+    assert.deepEqual(tried(calls), ['gemini-helium', 'gemini-3.5-flash-lite'], name);
+    assert.deepEqual(lines, [{ text: 'Hola' }, { done: true, truncated: false }], name);
+  }
+});
+
+test('an answer that already started is not cut by the wait limit', async () => {
+  const slow = () =>
+    new Response(
+      new ReadableStream({
+        async start(c) {
+          const enc = new TextEncoder();
+          c.enqueue(enc.encode(frame('a')));
+          await new Promise((r) => setTimeout(r, 80));
+          c.enqueue(enc.encode(frame('b', { finishReason: 'STOP' })));
+          c.close();
+        },
+      }),
+    );
+  const { lines, calls } = await run(ask(hello), slow, { patience: 30 });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(lines, [{ text: 'a' }, { text: 'b' }, { done: true, truncated: false }]);
+});
+
+test('the backup model gets all the time it needs', async () => {
+  const upstream = async (url, init) => {
+    if (modelOf(url) === 'gemini-helium') return hang(init);
+    await new Promise((r) => setTimeout(r, 80));
+    return good();
+  };
+  const { lines } = await run(ask(hello), upstream, { patience: 20 });
+  assert.deepEqual(lines[0], { text: 'Hola' });
+});
+
+test('goes straight to the backup for a minute after the main model fails', async () => {
+  let time = 1_000;
+  const shared = { health: {}, now: () => time };
+  const upstream = (url) => (modelOf(url) === 'gemini-helium' && time < 5_000 ? Response.json({}, { status: 503 }) : good());
+  await run(ask(hello), upstream, shared);
+  time = 10_000;
+  assert.deepEqual(tried((await run(ask(hello), upstream, shared)).calls), ['gemini-3.5-flash-lite']);
+  time = 62_000;
+  assert.deepEqual(tried((await run(ask(hello), upstream, shared)).calls), ['gemini-helium']);
+});
+
+test('while resting, the main model is still tried if the backup fails', async () => {
+  const shared = { health: { restUntil: 5_000 }, now: () => 0 };
+  const upstream = (url) => (modelOf(url) === 'gemini-helium' ? good() : Response.json({}, { status: 503 }));
+  const { lines, calls } = await run(ask(hello), upstream, shared);
+  assert.deepEqual(tried(calls), ['gemini-3.5-flash-lite', 'gemini-helium']);
+  assert.deepEqual(lines[0], { text: 'Hola' });
+});
+
+test('a chosen model equal to the backup is tried once', async () => {
+  const { calls } = await run(ask(hello), () => Response.json({}, { status: 503 }), {
+    env: { ...env, GEMINI_MODEL: 'gemini-3.5-flash-lite' },
+  });
+  assert.equal(calls.length, 1);
+});
+
+test('does not try the backup when the person leaves', async () => {
+  const leave = new AbortController();
+  const request = new Request(ask(hello), { signal: leave.signal });
+  const { calls } = await run(request, (_url, init) => {
+    setTimeout(() => leave.abort(), 10);
+    return hang(init);
+  });
+  assert.equal(calls.length, 1);
 });
